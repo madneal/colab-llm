@@ -44,6 +44,26 @@
 
 命令行对话：`python3 chat.py`（读取 `.env`）。其他客户端（Magpie、Cherry Studio、Chatbox、Open WebUI 等）选「OpenAI 兼容」。
 
+### 命令行一键部署（google-colab-cli）
+
+如果不想打开网页版 Colab，可以安装官方 CLI 直接在终端创建 GPU 运行时并按加固版 Notebook 逐步部署（会自动把生成的公网地址与 API Key 写入权限为 `600` 的 `.env`）：
+
+```bash
+uv tool install google-colab-cli
+# 部署 GLM-5.3-Flash（G4）
+python3 scripts/deploy_colab.py --model glm --session glm --gpu G4
+# 或部署 Qwen3.8-Flash-Next（G4） / Qwen3.8-27B（H100 或 A100）
+python3 scripts/deploy_colab.py --model flash-next --session flash --gpu G4
+python3 scripts/deploy_colab.py --model qwen27b --session qwen --gpu H100
+
+# 如需复用 Drive 中的编译缓存/secrets.json，可先手工建会话并挂载 Drive 再加 --reuse：
+# colab new -s glm --gpu G4 && colab drivemount -s glm
+# python3 scripts/deploy_colab.py --model glm --session glm --reuse
+
+# 用完务必释放 GPU：
+colab stop -s glm
+```
+
 ## 别人使用时需要改什么
 
 notebook 里没有写死任何个人信息，域名、隧道 token 和 API key 都从 Drive 的 `secrets.json`（或 Colab 左侧钥匙图标的 Secrets）读取。所以通常**什么都不用改**，只需要：

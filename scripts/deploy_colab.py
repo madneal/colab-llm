@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""使用 google-colab-cli 一键部署 colab-llm 中的加固版 Notebook。
+
+特点：
+- 直接读取仓库中对应的加固版 .ipynb，避免脚本与 Notebook 逻辑分叉
+- 默认以非交互方式跳过 drive.mount（若用户已手工执行 `colab drivemount -s <name>` 则自动复用 Drive 缓存）
+- 自动提取第 5 步输出的 COLAB_LLM_URL / COLAB_LLM_KEY / COLAB_LLM_MODEL，写入权限为 600 的 .env
+- 支持 --from-step 从任意步骤续跑，支持 --reuse 复用已有会话
+
+用法示例：
+  python3 scripts/deploy_colab.py --model glm --session glm --gpu G4
+  python3 scripts/deploy_colab.py --model flash-next --session flash --gpu G4
+  python3 scripts/deploy_colab.py --model qwen27b --session qwen --gpu H100
+  python3 scripts/deploy_colab.py --model glm --session glm --reuse --from-step 3
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+
+MODELS = {
+    "glm": {
+        "notebook": "notebooks/04_serve_glm_strata.ipynb",
+        "default_gpu": "G4",
+        "deploy_cells": [1, 2, 3, 4, 5],
+        "test_cell": 6,
+    },
+    "flash-next": {
+        "notebook": "notebooks/03_serve_flash_next.ipynb",
+        "default_gpu": "G4",
+        "deploy_cells": [1, 2, 3, 4, 5],
+        "test_cell": 6,
+    },
+    "qwen27b": {
+        "notebook": "notebooks/02_serve.ipynb",
+        "default_gpu": "A100",
+        "deploy_cells": [1, 2, 3, 5],
+        "test_cell": 4,
+    },
+}
+
+
+def load_cell(nb_path: Path, cell_idx: int, skip_drive_mount: bool = True) -> str:
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    src = "".join(nb["cells"][cell_idx]["source"])
+    if skip_drive_mount:
+        # 避免非交互 CLI 模式下 drive.mount() 卡住等待终端输入；若用户事先执行过 `colab drivemount`，
+        # /content/drive/MyDrive 已存在，仍会自动复用 Drive 中的编译缓存和 secrets.json。
+        src = src.replace(
+            "        from google.colab import drive\n        drive.mount('/content/drive')",
+            "        print('ℹ️ CLI 模式跳过交互式 drive.mount（如需 Drive 缓存，可先运行 colab drivemount）')",
+        ).replace(
+            "from google.colab import drive\ndrive.mount('/content/drive')",
+            "import os\nif not os.path.isdir('/content/drive/MyDrive'):\n"
+            "    print('ℹ️ CLI 模式跳过交互式 drive.mount（如需 Drive 缓存，可先运行 colab drivemount）')",
+        )
+    return src
+
+
+def run_cmd(cmd: list[str], capture: bool = False) -> subprocess.CompletedProcess[str]:
+    print(f"\n>>> {' '.join(cmd)}", flush=True)
+    if not capture:
+        res = subprocess.run(cmd, text=True)
+        if res.returncode != 0:
+            sys.exit(res.returncode)
+        return res
+
+    # 同时流式打印到终端并捕获 stdout 供解析 .env 信息
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line)
+    rc = proc.wait()
+    out = "".join(lines)
+    if rc != 0:
+        sys.exit(rc)
+    return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="")
+
+
+def write_env_atomic(env_path: Path, values: dict[str, str]) -> None:
+    existing: dict[str, str] = {}
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                k, v = s.split("=", 1)
+                existing[k.strip()] = v.strip()
+    existing.update(values)
+    tmp = env_path.with_suffix(".env.tmp")
+    content = "\n".join(f"{k}={v}" for k, v in existing.items()) + "\n"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, env_path)
+    print(f"\n✅ 已更新 {env_path}（权限 600）")
+
+
+def parse_env_output(output: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for key in ("COLAB_LLM_URL", "COLAB_LLM_KEY", "COLAB_LLM_MODEL"):
+        m = re.search(rf"^{key}=(.+)$", output, re.MULTILINE)
+        if m:
+            found[key] = m.group(1).strip()
+    return found
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="使用 google-colab-cli 部署 colab-llm 加固版服务")
+    ap.add_argument("--model", choices=sorted(MODELS), default="glm", help="模型方案（默认 glm）")
+    ap.add_argument("--session", "-s", default=None, help="Colab 会话名（默认与 --model 相同）")
+    ap.add_argument("--gpu", default=None, help="GPU 型号（如 G4 / H100 / A100）")
+    ap.add_argument("--reuse", action="store_true", help="复用已有会话，跳过 colab new")
+    ap.add_argument("--from-step", type=int, default=1, help="从第几个 cell 开始执行（默认 1）")
+    ap.add_argument("--test", action="store_true", help="部署完成后额外运行对话测速 cell")
+    ap.add_argument("--no-write-env", action="store_true", help="不自动写入本地 .env")
+    args = ap.parse_args()
+
+    spec = MODELS[args.model]
+    session = args.session or args.model
+    gpu = args.gpu or spec["default_gpu"]
+    nb_path = REPO_DIR / spec["notebook"]
+    if not nb_path.exists():
+        sys.exit(f"找不到 Notebook: {nb_path}")
+
+    if not args.reuse:
+        run_cmd(["colab", "new", "-s", session, "--gpu", gpu])
+
+    cells = [c for c in spec["deploy_cells"] if c >= args.from_step]
+    if args.test and spec["test_cell"] >= args.from_step:
+        cells.append(spec["test_cell"])
+
+    captured_env: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="colab-llm-deploy-") as td:
+        for cell_idx in cells:
+            code = load_cell(nb_path, cell_idx, skip_drive_mount=True)
+            script = Path(td) / f"step_{cell_idx}.py"
+            script.write_text(code, encoding="utf-8")
+            print(f"\n========== 执行 {nb_path.name} 第 {cell_idx} 步 ==========", flush=True)
+            res = run_cmd(["colab", "exec", "-s", session, "-f", str(script)], capture=True)
+            captured_env.update(parse_env_output(res.stdout))
+
+    if captured_env and not args.no_write_env:
+        write_env_atomic(REPO_DIR / ".env", captured_env)
+
+    print("\n部署步骤执行完毕。")
+    print(f"  查看会话状态: colab status -s {session}")
+    print(f"  测试对话:     python3 {REPO_DIR / 'chat.py'} \"你好\"")
+    print(f"  用完关机:     colab stop -s {session}   # 务必释放 GPU 避免持续扣计算单元")
+
+
+if __name__ == "__main__":
+    main()
