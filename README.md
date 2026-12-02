@@ -67,3 +67,9 @@ Drive 里用到的路径（不存在会自动创建）：`My Drive/models/secret
 
 - `.env` 和 `secrets.json` 已在 `.gitignore` 中，不要提交。
 - `secrets.json` 里的隧道 token 能控制你的子域名指向哪里，不要分享存放它的 Drive 文件夹。泄露后用 `cloudflared tunnel delete colab-llm` 删除重建。
+- **优先使用 Colab Secrets**：在 Colab 左侧钥匙图标配置 `CF_TUNNEL_TOKEN`、`CF_HOSTNAME`、`LLM_API_KEY`，避免把明文隧道 token 长期存在 Drive 同步目录。
+- **本 Fork 已做的安全加固**：
+  - **保活代理前置鉴权与路由白名单**（`03` / `04`）：仅转发 `/v1/*` 路径（阻断上游 Web UI、`/settings` 等非 API 路由暴露），并在读取请求体前用常量时间比较校验 `Authorization: Bearer` / `x-api-key`；默认限制单次请求体上限 32MB（`PROXY_MAX_BODY_MB` 可调）防 OOM。
+  - **密钥不进入命令行参数**：`cloudflared` 通过 `TUNNEL_TOKEN` 环境变量传参，`llama-server` 通过 `LLAMA_API_KEY`、`Strata` 通过 `STRATA_API_KEY` 传参，且显式绑定 `127.0.0.1`。
+  - **依赖版本锁定与完整性校验**：锁定 `cloudflared` 发布版本并校验 SHA256；锁定 `llama.cpp`、`Strata-GLM`、`Strata` 的 commit SHA。
+  - **脚本权限加固**：`scripts/setup_tunnel.sh` 使用 `umask 077` + 原子写盘消除权限竞态，重复运行默认保留原 `LLM_API_KEY`（加 `--rotate-key` 可手动轮换）。
