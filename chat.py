@@ -12,11 +12,19 @@
 """
 import json
 import os
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+
+def _ssl_context():
+    ctx = ssl.create_default_context()
+    if not ctx.get_ca_certs() and Path("/etc/ssl/cert.pem").is_file():
+        ctx.load_verify_locations(cafile="/etc/ssl/cert.pem")
+    return ctx
 
 
 def load_env():
@@ -44,7 +52,7 @@ def stream_chat(url, key, model, messages, max_tokens=4096):
                  "User-Agent": "colab-llm-chat/1.0"},  # Cloudflare 会拦截默认的 Python-urllib UA（error 1010）
     )
     t0, first, n, answer, in_think = time.time(), None, 0, [], False
-    with urllib.request.urlopen(req, timeout=600) as resp:
+    with urllib.request.urlopen(req, timeout=600, context=_ssl_context()) as resp:
         for raw in resp:
             line = raw.decode().strip()
             if not line.startswith("data: ") or line == "data: [DONE]":

@@ -84,28 +84,42 @@ def _colab_env() -> dict[str, str]:
     return env
 
 
-def run_cmd(cmd: list[str], capture: bool = False) -> subprocess.CompletedProcess[str]:
-    print(f"\n>>> {' '.join(cmd)}", flush=True)
+def run_cmd(cmd: list[str], capture: bool = False, retries: int = 3) -> subprocess.CompletedProcess[str]:
     env = _colab_env()
-    if not capture:
-        res = subprocess.run(cmd, text=True, env=env)
-        if res.returncode != 0:
-            sys.exit(res.returncode)
-        return res
+    for attempt in range(1, retries + 1):
+        print(f"\n>>> {' '.join(cmd)}" + (f" (retry {attempt}/{retries})" if attempt > 1 else ""), flush=True)
+        if not capture:
+            res = subprocess.run(cmd, text=True, env=env)
+            if res.returncode == 0:
+                return res
+            if attempt == retries:
+                sys.exit(res.returncode)
+            continue
 
-    # 同时流式打印到终端并捕获 stdout 供解析 .env 信息
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    lines: list[str] = []
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        lines.append(line)
-    rc = proc.wait()
-    out = "".join(lines)
-    if rc != 0:
-        sys.exit(rc)
-    return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="")
+        # 同时流式打印到终端并捕获 stdout；检测 colab-cli 偶发 WebSocket 断连卡死并自动清理重试
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        lines: list[str] = []
+        ws_lost = False
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            lines.append(line)
+            if "RuntimeError: Connection was lost." in line or "WebSocketConnectionClosedException" in line:
+                ws_lost = True
+                proc.kill()
+                break
+        rc = proc.wait()
+        out = "".join(lines)
+        if rc == 0 and not ws_lost:
+            return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr="")
+        if ws_lost and attempt < retries:
+            print("⚠️ colab-cli WebSocket 偶发断连，3 秒后自动重试...", flush=True)
+            import time
+            time.sleep(3)
+            continue
+        sys.exit(rc or 1)
+    sys.exit(1)
 
 
 def write_env_atomic(env_path: Path, values: dict[str, str]) -> None:
@@ -169,7 +183,7 @@ def main() -> None:
             script = Path(td) / f"step_{cell_idx}.py"
             script.write_text(code, encoding="utf-8")
             print(f"\n========== 执行 {nb_path.name} 第 {cell_idx} 步 ==========", flush=True)
-            res = run_cmd(["colab", "exec", "-s", session, "-f", str(script)], capture=True)
+            res = run_cmd(["colab", "exec", "--timeout", "0", "-s", session, "-f", str(script)], capture=True)
             captured_env.update(parse_env_output(res.stdout))
 
     if captured_env and not args.no_write_env:
