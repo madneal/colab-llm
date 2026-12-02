@@ -65,16 +65,36 @@ def load_cell(nb_path: Path, cell_idx: int, skip_drive_mount: bool = True) -> st
     return src
 
 
+def _colab_env() -> dict[str, str]:
+    """Ensure SSL_CERT_FILE is set on macOS Python installs so websocket-client trusts system/certifi CAs."""
+    env = os.environ.copy()
+    if not env.get("SSL_CERT_FILE"):
+        candidates = []
+        try:
+            import certifi  # type: ignore
+            candidates.append(Path(certifi.where()))
+        except Exception:
+            pass
+        candidates.extend(Path.home().glob(".local/share/uv/tools/google-colab-cli/lib/python*/site-packages/certifi/cacert.pem"))
+        candidates.append(Path("/etc/ssl/cert.pem"))
+        for c in candidates:
+            if c.is_file():
+                env["SSL_CERT_FILE"] = str(c)
+                break
+    return env
+
+
 def run_cmd(cmd: list[str], capture: bool = False) -> subprocess.CompletedProcess[str]:
     print(f"\n>>> {' '.join(cmd)}", flush=True)
+    env = _colab_env()
     if not capture:
-        res = subprocess.run(cmd, text=True)
+        res = subprocess.run(cmd, text=True, env=env)
         if res.returncode != 0:
             sys.exit(res.returncode)
         return res
 
     # 同时流式打印到终端并捕获 stdout 供解析 .env 信息
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     lines: list[str] = []
     assert proc.stdout is not None
     for line in proc.stdout:
