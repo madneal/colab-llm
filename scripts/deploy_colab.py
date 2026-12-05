@@ -151,6 +151,70 @@ def parse_env_output(output: str) -> dict[str, str]:
     return found
 
 
+def sync_magpie(provider_id: str, values: dict[str, str]) -> None:
+    magpie = Path("/Applications/magpie.app/Contents/MacOS/magpie")
+    if not magpie.is_file():
+        print("⚠️ 未找到 Magpie (/Applications/magpie.app)，跳过同步")
+        return
+    url = values.get("COLAB_LLM_URL", "").rstrip("/")
+    key = values.get("COLAB_LLM_KEY", "")
+    model = values.get("COLAB_LLM_MODEL", "glm-5.3-flash")
+    if not (url and key):
+        print("⚠️ 缺少 COLAB_LLM_URL / COLAB_LLM_KEY，跳过 Magpie 同步")
+        return
+    anth = url.removesuffix("/v1")
+    exists = subprocess.run([str(magpie), "provider", provider_id], capture_output=True, text=True).returncode == 0
+    if exists:
+        cmd = [str(magpie), "provider", "set", provider_id,
+               f"url={url}", f"anthropic={anth}", f"key={key}", f"models={model}",
+               "context=512k", "user-agent=magpie"]
+    else:
+        cmd = [str(magpie), "provider", "add", f"Colab {model}", f"id={provider_id}",
+               f"url={url}", f"anthropic={anth}", f"key={key}", f"models={model}",
+               "context=512k", "user-agent=magpie"]
+    res = subprocess.run(cmd, text=True)
+    if res.returncode == 0:
+        print(f"✅ 已同步 Magpie provider `{provider_id}` ({model})")
+        subprocess.run([str(magpie), "provider", "test", provider_id], text=True)
+    else:
+        print(f"⚠️ Magpie 同步失败（退出码 {res.returncode}）")
+
+
+def run_keepalive_loop(session: str, interval: int = 300) -> None:
+    """每 interval 秒向 Colab 内核发送一次轻量健康检查，防止空闲回收，同时自动拉起异常退出的代理/隧道。"""
+    import time
+    ping_code = (
+        "import time, subprocess\n"
+        "msgs = []\n"
+        "if 'proxy_proc' in globals() and proxy_proc.poll() is not None:\n"
+        "    proxy_proc = subprocess.Popen(['python3', '/content/keepalive_proxy.py'], env=PROXY_ENV, "
+        "stdout=open('/content/keepalive_proxy.log', 'a'), stderr=subprocess.STDOUT, start_new_session=True)\n"
+        "    msgs.append('proxy restarted')\n"
+        "if 'tunnel' in globals() and tunnel.poll() is not None:\n"
+        "    tunnel = subprocess.Popen(TUNNEL_CMD, env=TUNNEL_ENV, "
+        "stdout=open('/content/cloudflared.log', 'a'), stderr=subprocess.STDOUT, start_new_session=True)\n"
+        "    msgs.append('tunnel restarted')\n"
+        "print(time.strftime('%H:%M:%S'), 'keepalive OK' if not msgs else ', '.join(msgs))\n"
+    )
+    print(f"🔄 启动保活心跳（会话 {session}，每 {interval}s 一次；执行 colab stop -s {session} 后会自动退出）", flush=True)
+    env = _colab_env()
+    consecutive_fail = 0
+    while True:
+        time.sleep(interval)
+        res = subprocess.run(["colab", "exec", "--timeout", "60", "-s", session],
+                             input=ping_code, text=True, capture_output=True, env=env)
+        out = (res.stdout + res.stderr).strip()
+        if res.returncode == 0:
+            consecutive_fail = 0
+            print(f"[keepalive] {out.splitlines()[-1] if out else 'OK'}", flush=True)
+        else:
+            consecutive_fail += 1
+            print(f"[keepalive] 失败 ({consecutive_fail}/3): {out[-200:]}", flush=True)
+            if "not found" in out.lower() or "404" in out or consecutive_fail >= 3:
+                print(f"[keepalive] 会话 {session} 已停止或不可达，保活退出。", flush=True)
+                break
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="使用 google-colab-cli 部署 colab-llm 加固版服务")
     ap.add_argument("--model", choices=sorted(MODELS), default="glm", help="模型方案（默认 glm）")
@@ -160,10 +224,18 @@ def main() -> None:
     ap.add_argument("--from-step", type=int, default=1, help="从第几个 cell 开始执行（默认 1）")
     ap.add_argument("--test", action="store_true", help="部署完成后额外运行对话测速 cell")
     ap.add_argument("--no-write-env", action="store_true", help="不自动写入本地 .env")
+    ap.add_argument("--sync-magpie", nargs="?", const="colab-glm", default=None,
+                    help="部署完成后自动同步更新 Magpie provider（默认 id=colab-glm）")
+    ap.add_argument("--keepalive", action="store_true", help="部署完成后持续运行每 5 分钟心跳保活防空闲回收")
+    ap.add_argument("--keepalive-only", action="store_true", help="仅对已有会话运行保活心跳循环")
     args = ap.parse_args()
 
     spec = MODELS[args.model]
     session = args.session or args.model
+    if args.keepalive_only:
+        run_keepalive_loop(session)
+        return
+
     gpu = args.gpu or spec["default_gpu"]
     nb_path = REPO_DIR / spec["notebook"]
     if not nb_path.exists():
@@ -188,11 +260,16 @@ def main() -> None:
 
     if captured_env and not args.no_write_env:
         write_env_atomic(REPO_DIR / ".env", captured_env)
+    if args.sync_magpie and captured_env:
+        sync_magpie(args.sync_magpie, captured_env)
 
     print("\n部署步骤执行完毕。")
     print(f"  查看会话状态: colab status -s {session}")
     print(f"  测试对话:     python3 {REPO_DIR / 'chat.py'} \"你好\"")
+    print(f"  后台保活:     python3 {REPO_DIR / 'scripts/deploy_colab.py'} --session {session} --keepalive-only")
     print(f"  用完关机:     colab stop -s {session}   # 务必释放 GPU 避免持续扣计算单元")
+    if args.keepalive:
+        run_keepalive_loop(session)
 
 
 if __name__ == "__main__":
