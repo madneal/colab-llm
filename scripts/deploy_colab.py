@@ -215,7 +215,15 @@ def run_keepalive_loop(session: str, interval: int = 300) -> None:
                 break
 
 
+def _prevent_sleep_macos() -> None:
+    """在 macOS 上防止部署/保活期间系统自动休眠；随当前进程退出自动结束。"""
+    if sys.platform == "darwin" and Path("/usr/bin/caffeinate").is_file():
+        subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main() -> None:
+    _prevent_sleep_macos()
     ap = argparse.ArgumentParser(description="使用 google-colab-cli 部署 colab-llm 加固版服务")
     ap.add_argument("--model", choices=sorted(MODELS), default="glm", help="模型方案（默认 glm）")
     ap.add_argument("--session", "-s", default=None, help="Colab 会话名（默认与 --model 相同）")
