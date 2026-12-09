@@ -30,30 +30,40 @@ MODELS = {
     "glm": {
         "notebook": "notebooks/04_serve_glm_strata.ipynb",
         "default_gpu": "G4",
+        "default_ctx": "512k",
+        "default_provider": "colab-glm",
         "deploy_cells": [1, 2, 3, 4, 5],
         "test_cell": 6,
     },
     "flash-next": {
         "notebook": "notebooks/03_serve_flash_next.ipynb",
         "default_gpu": "G4",
+        "default_ctx": "1024k",
+        "default_provider": "colab-flash",
         "deploy_cells": [1, 2, 3, 4, 5],
         "test_cell": 6,
     },
     "qwen4-35b": {
         "notebook": "notebooks/05_serve_qwen4_35b.ipynb",
         "default_gpu": "L4",
+        "default_ctx": "192k",
+        "default_provider": "colab-qwen4",
         "deploy_cells": [1, 2, 3, 4, 5],
         "test_cell": 6,
     },
     "qwen4-cyber": {
         "notebook": "notebooks/05_serve_qwen4_35b.ipynb",
         "default_gpu": "L4",
+        "default_ctx": "192k",
+        "default_provider": "colab-qwen4",
         "deploy_cells": [1, 2, 3, 4, 5],
         "test_cell": 6,
     },
     "qwen27b": {
         "notebook": "notebooks/02_serve.ipynb",
         "default_gpu": "A100",
+        "default_ctx": "64k",
+        "default_provider": "colab-qwen27b",
         "deploy_cells": [1, 2, 3, 5],
         "test_cell": 4,
     },
@@ -156,21 +166,22 @@ def write_env_atomic(env_path: Path, values: dict[str, str]) -> None:
 
 def parse_env_output(output: str) -> dict[str, str]:
     found: dict[str, str] = {}
-    for key in ("COLAB_LLM_URL", "COLAB_LLM_KEY", "COLAB_LLM_MODEL"):
+    for key in ("COLAB_LLM_URL", "COLAB_LLM_KEY", "COLAB_LLM_MODEL", "COLAB_LLM_CTX"):
         m = re.search(rf"^{key}=(.+)$", output, re.MULTILINE)
         if m:
             found[key] = m.group(1).strip()
     return found
 
 
-def sync_magpie(provider_id: str, values: dict[str, str]) -> None:
+def sync_magpie(provider_id: str, values: dict[str, str], default_ctx: str = "192k") -> None:
     magpie = Path("/Applications/magpie.app/Contents/MacOS/magpie")
     if not magpie.is_file():
         print("⚠️ 未找到 Magpie (/Applications/magpie.app)，跳过同步")
         return
     url = values.get("COLAB_LLM_URL", "").rstrip("/")
     key = values.get("COLAB_LLM_KEY", "")
-    model = values.get("COLAB_LLM_MODEL", "glm-5.3-flash")
+    model = values.get("COLAB_LLM_MODEL", "qwen4-35b-cyber")
+    ctx = values.get("COLAB_LLM_CTX") or default_ctx
     if not (url and key):
         print("⚠️ 缺少 COLAB_LLM_URL / COLAB_LLM_KEY，跳过 Magpie 同步")
         return
@@ -179,17 +190,102 @@ def sync_magpie(provider_id: str, values: dict[str, str]) -> None:
     if exists:
         cmd = [str(magpie), "provider", "set", provider_id,
                f"url={url}", f"anthropic={anth}", f"key={key}", f"models={model}",
-               "context=512k", "user-agent=magpie"]
+               f"context={ctx}", "user-agent=magpie"]
     else:
         cmd = [str(magpie), "provider", "add", f"Colab {model}", f"id={provider_id}",
                f"url={url}", f"anthropic={anth}", f"key={key}", f"models={model}",
-               "context=512k", "user-agent=magpie"]
+               f"context={ctx}", "user-agent=magpie"]
     res = subprocess.run(cmd, text=True)
     if res.returncode == 0:
-        print(f"✅ 已同步 Magpie provider `{provider_id}` ({model})")
+        print(f"✅ 已同步 Magpie provider `{provider_id}` ({model}, context={ctx})")
         subprocess.run([str(magpie), "provider", "test", provider_id], text=True)
     else:
         print(f"⚠️ Magpie 同步失败（退出码 {res.returncode}）")
+
+
+def sync_paseo(provider_id: str, model: str, label: str | None = None) -> None:
+    cfg_path = Path.home() / ".paseo" / "config.json"
+    if not cfg_path.is_file():
+        print(f"⚠️ 未找到 Paseo 配置文件 ({cfg_path})，跳过同步")
+        return
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    claude = cfg.setdefault("agents", {}).setdefault("providers", {}).setdefault("claude", {})
+    models = claude.setdefault("additionalModels", [])
+    target_id = f"{provider_id}/{model}"
+    entry = {
+        "id": target_id,
+        "label": label or f"{model} · Colab",
+        "description": "via magpie",
+    }
+    for i, item in enumerate(models):
+        if isinstance(item, dict) and item.get("id") == target_id:
+            models[i] = entry
+            break
+    else:
+        models.append(entry)
+    tmp = cfg_path.with_suffix(".json.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, cfg_path)
+    print(f"✅ 已同步 Paseo 模型 `{target_id}` -> {cfg_path}")
+
+
+def resize_context(session: str, ctx_tokens: int, kv_type: str = "q4_0", parallel: int = 1,
+                   magpie_provider: str | None = None) -> None:
+    """在不重新下载/编译的前提下，热重启运行中会话的 llama-server 以调整上下文长度。"""
+    if ctx_tokens < 4096 or ctx_tokens % 1024 != 0:
+        sys.exit(f"上下文长度需为 >= 4096 且为 1024 的整数倍，收到: {ctx_tokens}")
+    code = (
+        "import os, subprocess, time, urllib.request\n"
+        f"CTX, PARALLEL, KV_TYPE = {ctx_tokens}, {parallel}, {kv_type!r}\n"
+        "subprocess.run(['pkill', '-f', 'llama-server'])\n"
+        "time.sleep(2)\n"
+        "SERVER_CMD = [\n"
+        "    SERVER, '-m', MODEL_PATH, '--alias', MODEL_ALIAS,\n"
+        "    '-ngl', '99', '--fit', 'on', '-c', str(CTX), '-np', str(PARALLEL), '--kv-unified',\n"
+        "    '-fa', 'on', '-ctk', KV_TYPE, '-ctv', KV_TYPE,\n"
+        "    '-b', '1024', '-ub', '512',\n"
+        "    '-lm', 'mmap', '--lazy-mode', 'on',\n"
+        "    '--temp', '1.0', '--top-p', '0.95', '--top-k', '20', '--min-p', '0',\n"
+        "    '--jinja', '--no-webui', '--host', '127.0.0.1', '--port', '8001',\n"
+        "]\n"
+        "open('/content/llama-server.log', 'w').close()\n"
+        "proc = subprocess.Popen(SERVER_CMD, env=SERVER_ENV, stdout=open('/content/llama-server.log', 'a'),\n"
+        "                        stderr=subprocess.STDOUT, start_new_session=True)\n"
+        "ready = False\n"
+        "for i in range(90):\n"
+        "    try:\n"
+        "        if urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5).status == 200:\n"
+        "            print(f'✅ llama-server 热重启就绪 ({i*2}s) | ctx={CTX} ({CTX//1024}k) | kv={KV_TYPE} | np={PARALLEL}')\n"
+        "            ready = True; break\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    if proc.poll() is not None:\n"
+        "        break\n"
+        "    time.sleep(2)\n"
+        "if not ready:\n"
+        "    print('❌ 热重启失败，最后 25 行日志:')\n"
+        "    print(open('/content/llama-server.log').read()[-2500:])\n"
+        "    raise SystemExit(1)\n"
+        "print(f'COLAB_LLM_CTX={CTX // 1024}k')\n"
+        "print(subprocess.check_output(['nvidia-smi', '--query-gpu=memory.used,memory.total', '--format=csv']).decode().strip())\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="colab-llm-resize-") as td:
+        script = Path(td) / "resize_ctx.py"
+        script.write_text(code, encoding="utf-8")
+        res = run_cmd(["colab", "exec", "--timeout", "180", "-s", session, "-f", str(script)], capture=True)
+    ctx_k = f"{ctx_tokens // 1024}k"
+    if magpie_provider:
+        magpie = Path("/Applications/magpie.app/Contents/MacOS/magpie")
+        if magpie.is_file():
+            subprocess.run([str(magpie), "provider", "set", magpie_provider, f"context={ctx_k}"], text=True)
+            print(f"✅ 已同步更新 Magpie provider `{magpie_provider}` context={ctx_k}")
+    env_path = REPO_DIR / ".env"
+    if env_path.exists() and "COLAB_LLM_CTX=" in res.stdout:
+        write_env_atomic(env_path, {"COLAB_LLM_CTX": ctx_k})
 
 
 def run_keepalive_loop(session: str, interval: int = 300) -> None:
@@ -244,16 +340,30 @@ def main() -> None:
     ap.add_argument("--from-step", type=int, default=1, help="从第几个 cell 开始执行（默认 1）")
     ap.add_argument("--test", action="store_true", help="部署完成后额外运行对话测速 cell")
     ap.add_argument("--no-write-env", action="store_true", help="不自动写入本地 .env")
-    ap.add_argument("--sync-magpie", nargs="?", const="colab-glm", default=None,
-                    help="部署完成后自动同步更新 Magpie provider（默认 id=colab-glm）")
+    ap.add_argument("--sync-magpie", nargs="?", const="", default=None,
+                    help="部署完成后自动同步更新 Magpie provider（不传值则按模型取默认 id）")
+    ap.add_argument("--sync-paseo", action="store_true",
+                    help="同步注册到 ~/.paseo/config.json（配合 --sync-magpie 使用）")
+    ap.add_argument("--paseo-label", default=None, help="Paseo 中显示的模型名称（可选）")
+    ap.add_argument("--resize-ctx", type=int, default=None,
+                    help="对已有会话热调整 llama-server 上下文 tokens（如 196608）后退出")
+    ap.add_argument("--kv-type", default="q4_0", choices=("q4_0", "q8_0", "f16"),
+                    help="配合 --resize-ctx 使用的 KV cache 量化类型（默认 q4_0）")
+    ap.add_argument("--parallel", type=int, default=1,
+                    help="配合 --resize-ctx 使用的并发槽位数（默认 1）")
     ap.add_argument("--keepalive", action="store_true", help="部署完成后持续运行每 5 分钟心跳保活防空闲回收")
     ap.add_argument("--keepalive-only", action="store_true", help="仅对已有会话运行保活心跳循环")
     args = ap.parse_args()
 
     spec = MODELS[args.model]
     session = args.session or args.model
+    magpie_provider = (args.sync_magpie or spec["default_provider"]) if args.sync_magpie is not None else None
     if args.keepalive_only:
         run_keepalive_loop(session)
+        return
+    if args.resize_ctx is not None:
+        resize_context(session, args.resize_ctx, kv_type=args.kv_type, parallel=args.parallel,
+                       magpie_provider=magpie_provider)
         return
 
     gpu = args.gpu or spec["default_gpu"]
@@ -280,8 +390,10 @@ def main() -> None:
 
     if captured_env and not args.no_write_env:
         write_env_atomic(REPO_DIR / ".env", captured_env)
-    if args.sync_magpie and captured_env:
-        sync_magpie(args.sync_magpie, captured_env)
+    if magpie_provider and captured_env:
+        sync_magpie(magpie_provider, captured_env, default_ctx=spec["default_ctx"])
+        if args.sync_paseo:
+            sync_paseo(magpie_provider, captured_env.get("COLAB_LLM_MODEL", args.model), label=args.paseo_label)
 
     print("\n部署步骤执行完毕。")
     print(f"  查看会话状态: colab status -s {session}")
