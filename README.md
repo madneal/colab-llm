@@ -13,6 +13,7 @@
 | `02_serve.ipynb` | Qwen3.8-27B | llama.cpp | A100 / H100 / G4 | 256K | — | 1 |
 | `03_serve_flash_next.ipynb` | [Qwen3.8-Flash-Next 无审查 IQ3_S](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)（180B MoE） | llama.cpp | **G4** | 1M | 单人约 100 tok/s；4 人同时约 57 tok/s/人 | 4（可调） |
 | `04_serve_glm_strata.ipynb` | [GLM-5.3-Flash Maya-S-v2](https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF) + [去审查 LoRA](https://huggingface.co/GCSA-AiLab/GLM-5.3-Flash-Abliterated-LoRA-GGUF)（320B MoE） | [Strata-GLM](https://github.com/Indras-Mirror/Strata-GLM) | **G4** | 512K | 单人约 45 tok/s | **1** |
+| `05_serve_qwen4_35b.ipynb` | [Qwen4-35B-A3B-Cyber](https://huggingface.co/sergiogmn/Qwen4-35B-A3B-Cyber-GGUF)（35B MoE，Apache 2.0） | llama.cpp | **L4 / A100 / G4** | L4: 192K (`q4_0` KV) / A100: 128K | L4 实测约 44 tok/s | 1–4 |
 
 - 多人同时用选 03；只有自己用、想试更大的模型可以选 04（每个问题都会先思考很久）。
 - 02 需要先用 `01_download_to_drive.ipynb`（CPU 运行时即可）把模型下载到 Drive；03、04 每次直接从 Hugging Face 下载到机器上（几分钟）。
@@ -50,11 +51,16 @@
 
 ```bash
 uv tool install google-colab-cli
+# 部署 Qwen4-35B-A3B-Cyber（L4 性价比推荐，192K 上下文，自动同步 Magpie / Paseo）
+python3 scripts/deploy_colab.py --model qwen4-cyber --session qwen4-cyber --gpu L4 --sync-magpie --sync-paseo
 # 部署 GLM-5.3-Flash（G4）
 python3 scripts/deploy_colab.py --model glm --session glm --gpu G4
 # 或部署 Qwen3.8-Flash-Next（G4） / Qwen3.8-27B（H100 或 A100）
 python3 scripts/deploy_colab.py --model flash-next --session flash --gpu G4
 python3 scripts/deploy_colab.py --model qwen27b --session qwen --gpu H100
+
+# 热调整运行中会话的上下文长度（无需重下模型/重编引擎）
+python3 scripts/deploy_colab.py --session qwen4-cyber --resize-ctx 196608 --kv-type q4_0 --sync-magpie colab-qwen4
 
 # 如需复用 Drive 中的编译缓存/secrets.json，可先手工建会话并挂载 Drive 再加 --reuse：
 # colab new -s glm --gpu G4 && colab drivemount -s glm
@@ -62,6 +68,18 @@ python3 scripts/deploy_colab.py --model qwen27b --session qwen --gpu H100
 
 # 用完务必释放 GPU：
 colab stop -s glm
+```
+
+### Agent Skill（Claude Code / Codex / Antigravity）
+
+本仓库在 [`skills/colab-llm/`](skills/colab-llm/SKILL.md) 提供了开箱即用的跨 Agent Skill，可直接让 AI 代理完成查余额、抢卡部署、热扩上下文、保活、同步 Magpie/Paseo 与停机释放：
+
+```bash
+# 通过 skills CLI 安装到全局
+npx skills add madneal/colab-llm
+
+# 或手动复制到 ~/.agents/skills/
+cp -R skills/colab-llm ~/.agents/skills/colab-llm
 ```
 
 ## 别人使用时需要改什么
