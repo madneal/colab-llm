@@ -41,7 +41,13 @@ MODELS = {
     },
     "qwen4-35b": {
         "notebook": "notebooks/05_serve_qwen4_35b.ipynb",
-        "default_gpu": "A100",
+        "default_gpu": "L4",
+        "deploy_cells": [1, 2, 3, 4, 5],
+        "test_cell": 6,
+    },
+    "qwen4-cyber": {
+        "notebook": "notebooks/05_serve_qwen4_35b.ipynb",
+        "default_gpu": "L4",
         "deploy_cells": [1, 2, 3, 4, 5],
         "test_cell": 6,
     },
