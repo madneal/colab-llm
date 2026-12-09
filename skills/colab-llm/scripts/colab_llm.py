@@ -69,10 +69,10 @@ def _run(cmd: list[str], check: bool = True) -> int:
 
 
 def cmd_status(_args: argparse.Namespace) -> None:
-    print("=== Colab Account & Compute Units ===")
-    _run(["colab", "whoami"], check=False)
+    print("=== Colab Compute Units & Eligible GPUs ===")
+    _run(["colab", "usage"], check=False)
     print("\n=== Active Sessions ===")
-    _run(["colab", "list"], check=False)
+    _run(["colab", "sessions"], check=False)
 
 
 def cmd_deploy(args: argparse.Namespace) -> None:
@@ -149,7 +149,7 @@ def cmd_sync(args: argparse.Namespace) -> None:
 def cmd_stop(args: argparse.Namespace) -> None:
     _run(["colab", "stop", "-s", args.session])
     print("\n=== Updated Balance ===")
-    _run(["colab", "whoami"], check=False)
+    _run(["colab", "usage"], check=False)
 
 
 def main() -> None:
